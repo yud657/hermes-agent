@@ -165,4 +165,21 @@ describe('watchSessionPins remote pull', () => {
 
     expect($pinnedSessionIds.get()).not.toContain('race')
   })
+
+  it('keeps a local unpin from being re-pinned by a stale remote page', async () => {
+    // Row is pinned server-side and already mirrored locally.
+    $sessions.set([row('stale', { pinned: true })])
+    $pinnedSessionIds.set(['stale'])
+    await flush()
+    patch.mockClear()
+
+    // User unpins locally. The backend row still reports pinned=true until
+    // our PATCH(false) lands — the pull must not re-pin it in that window
+    // (the historical bug: cancel-pin was a no-op, the chat stayed pinned).
+    $pinnedSessionIds.set([])
+    await flush()
+
+    expect($pinnedSessionIds.get()).not.toContain('stale')
+    expect(patch).toHaveBeenCalledWith('stale', false, undefined)
+  })
 })

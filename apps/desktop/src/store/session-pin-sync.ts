@@ -93,48 +93,82 @@ function pullRemotePins(): void {
   }
 }
 
+// Re-entrancy guard: pinSession/unpinSession mutate $pinnedSessionIds, which
+// re-fires reconcile through the store listener while we're already inside
+// one. A re-entrant pass would see the pull's own adoption as a "new" local
+// pin and echo it back as a redundant PATCH. Re-entrancy is only meaningful
+// for the *next* external change; skip it here and let the outer pass finish.
+let reconciling = false
+
 function reconcile(): void {
   // Config/session REST is only reachable through the Electron bridge.
-  if (!window.hermesDesktop) {
+  if (!window.hermesDesktop || reconciling) {
     return
   }
+  reconciling = true
 
-  pullRemotePins()
+  try {
+    // Snapshot BEFORE the pull: local pin-set changes made by the user (or
+    // this app) that haven't been mirrored to the backend yet. Mark them as
+    // in-flight writes so pullRemotePins can't immediately undo them —
+    // otherwise unpin is a no-op: the user removes the pin locally, reconcile
+    // fires, pullRemotePins still sees row.pinned===true server-side (our
+    // PATCH hasn't been sent yet) and re-pins it, and because the id is back
+    // in the local set the unpin writePin never fires. Same hazard in reverse
+    // for a fresh local pin vs a stale row.pinned===false page.
+    const before = new Set($pinnedSessionIds.get())
+    for (const id of before) {
+      if (!mirrored.has(id) && !unconfirmed.has(id)) {
+        unconfirmed.set(id, true)
+      }
+    }
+    for (const id of mirrored) {
+      if (!before.has(id) && !unconfirmed.has(id)) {
+        unconfirmed.set(id, false)
+      }
+    }
 
-  const current = new Set($pinnedSessionIds.get())
+    pullRemotePins()
 
-  // Unpinned: anything we were tracking that's no longer in the set.
-  for (const id of [...mirrored, ...pending]) {
-    if (!current.has(id)) {
-      mirrored.delete(id)
+    // Snapshot AFTER the pull: pullRemotePins may have adopted a remote pin
+    // into the local set, and the push pass below must see that state.
+    const current = new Set($pinnedSessionIds.get())
+
+    // Unpinned: anything we were tracking that's no longer in the set.
+    for (const id of [...mirrored, ...pending]) {
+      if (!current.has(id)) {
+        mirrored.delete(id)
+        pending.delete(id)
+        void writePin(id, false, profileFor(id)).catch(() => {})
+      }
+    }
+
+    // Newly pinned: hold until we can resolve the row (for its profile).
+    for (const id of current) {
+      if (!mirrored.has(id)) {
+        pending.add(id)
+      }
+    }
+
+    // Flush whatever we can resolve now; unresolved ids (row not loaded yet)
+    // retry on the next $sessions change.
+    for (const id of [...pending]) {
+      const row = $sessions.get().find(entry => sessionMatchesStoredId(entry, id))
+
+      if (!row) {
+        continue
+      }
+
       pending.delete(id)
-      void writePin(id, false, profileFor(id)).catch(() => {})
+      mirrored.add(id)
+      void writePin(id, true, row.profile).catch(() => {
+        // Let a later reconcile retry the mirror.
+        mirrored.delete(id)
+        pending.add(id)
+      })
     }
-  }
-
-  // Newly pinned: hold until we can resolve the row (for its profile).
-  for (const id of current) {
-    if (!mirrored.has(id)) {
-      pending.add(id)
-    }
-  }
-
-  // Flush whatever we can resolve now; unresolved ids (row not loaded yet)
-  // retry on the next $sessions change.
-  for (const id of [...pending]) {
-    const row = $sessions.get().find(entry => sessionMatchesStoredId(entry, id))
-
-    if (!row) {
-      continue
-    }
-
-    pending.delete(id)
-    mirrored.add(id)
-    void writePin(id, true, row.profile).catch(() => {
-      // Let a later reconcile retry the mirror.
-      mirrored.delete(id)
-      pending.add(id)
-    })
+  } finally {
+    reconciling = false
   }
 }
 
